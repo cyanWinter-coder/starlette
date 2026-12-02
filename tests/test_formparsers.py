@@ -17,7 +17,7 @@ from starlette.applications import Starlette
 from starlette.datastructures import FormData, Headers, UploadFile
 from starlette.exceptions import StarletteDeprecationWarning
 from starlette.formparsers import FormMessage, FormParser, MultiPartException, MultiPartParser
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse
 from starlette.routing import Mount
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -1111,6 +1111,205 @@ def test_multipart_closes_tempfile_on_oserror(
 def test_form_message_is_deprecated() -> None:
     with pytest.warns(StarletteDeprecationWarning, match="`FormMessage` is deprecated"):
         FormMessage(1)
+
+
+@pytest.mark.anyio
+async def test_multipart_truncated_body_raises() -> None:
+    """A body cut off before the closing boundary must not resolve to a partial form."""
+
+    async def truncated_stream() -> AsyncGenerator[bytes, None]:
+        yield (
+            b"--boundary\r\n"
+            b'Content-Disposition: form-data; name="field1"\r\n\r\n'
+            b"value1\r\n"
+            b"--boundary\r\n"
+            b'Content-Disposition: form-data; name="file"; filename="example.txt"\r\n'
+            b"Content-Type: text/plain\r\n\r\n"
+            b"partial content"
+        )
+
+    parser = MultiPartParser(
+        Headers({"Content-Type": "multipart/form-data; boundary=boundary"}),
+        truncated_stream(),
+    )
+    with pytest.raises(MultiPartException, match="Multipart body was truncated before the closing boundary."):
+        await parser.parse()
+
+
+@pytest.mark.anyio
+async def test_multipart_truncated_body_closes_tempfile() -> None:
+    """A truncated body must close the temporary files it already created."""
+
+    async def truncated_stream() -> AsyncGenerator[bytes, None]:
+        yield (
+            b"--boundary\r\n"
+            b'Content-Disposition: form-data; name="file"; filename="example.txt"\r\n'
+            b"Content-Type: text/plain\r\n\r\n"
+            b"partial content"
+        )
+
+    parser = MultiPartParser(
+        Headers({"Content-Type": "multipart/form-data; boundary=boundary"}),
+        truncated_stream(),
+    )
+    tempfile = SpooledTemporaryFile[bytes]()
+
+    with (
+        mock.patch("starlette.formparsers.SpooledTemporaryFile", return_value=tempfile),
+        pytest.raises(MultiPartException, match="truncated"),
+    ):
+        await parser.parse()
+
+    assert tempfile.closed
+
+
+@pytest.mark.anyio
+async def test_multipart_empty_body_returns_empty_form() -> None:
+    async def empty_stream() -> AsyncGenerator[bytes, None]:
+        if False:  # pragma: no cover - the generator yields nothing
+            yield b""
+
+    parser = MultiPartParser(
+        Headers({"Content-Type": "multipart/form-data; boundary=boundary"}),
+        empty_stream(),
+    )
+    assert await parser.parse() == FormData()
+
+
+@pytest.mark.anyio
+async def test_multipart_truncation_is_distinct_from_invalid_data() -> None:
+    async def invalid_stream() -> AsyncGenerator[bytes, None]:
+        yield b"this is not a multipart body at all"
+
+    parser = MultiPartParser(
+        Headers({"Content-Type": "multipart/form-data; boundary=boundary"}),
+        invalid_stream(),
+    )
+    with pytest.raises(MultiPartException, match="Invalid multipart data."):
+        await parser.parse()
+
+
+@pytest.mark.anyio
+async def test_multipart_truncation_detected_across_chunks() -> None:
+    """Truncation must be detected even when it lands between stream chunks."""
+
+    async def split_stream() -> AsyncGenerator[bytes, None]:
+        payload = b'--boundary\r\nContent-Disposition: form-data; name="field1"\r\n\r\nvalue1\r\n--boundary\r\n'
+        for index in range(0, len(payload), 4):
+            yield payload[index : index + 4]
+
+    parser = MultiPartParser(
+        Headers({"Content-Type": "multipart/form-data; boundary=boundary"}),
+        split_stream(),
+    )
+    with pytest.raises(MultiPartException, match="truncated"):
+        await parser.parse()
+
+
+@pytest.mark.anyio
+async def test_multipart_client_disconnect_propagates_and_closes_tempfile() -> None:
+    """A client disconnect must surface unchanged, still closing temp resources."""
+
+    async def disconnecting_stream() -> AsyncGenerator[bytes, None]:
+        yield (
+            b"--boundary\r\n"
+            b'Content-Disposition: form-data; name="file"; filename="example.txt"\r\n'
+            b"Content-Type: text/plain\r\n\r\n"
+            b"content"
+        )
+        raise ClientDisconnect()
+
+    parser = MultiPartParser(
+        Headers({"Content-Type": "multipart/form-data; boundary=boundary"}),
+        disconnecting_stream(),
+    )
+    tempfile = SpooledTemporaryFile[bytes]()
+
+    with (
+        mock.patch("starlette.formparsers.SpooledTemporaryFile", return_value=tempfile),
+        pytest.raises(ClientDisconnect),
+    ):
+        await parser.parse()
+
+    assert tempfile.closed
+
+
+@pytest.mark.anyio
+async def test_multipart_limit_stops_pulling_the_stream() -> None:
+    """Once a limit is exceeded, no further chunk is pulled from the request stream."""
+    chunks = [b'--B\r\nContent-Disposition: form-data; name="N0";\r\n\r\n\r\n']
+    chunks.extend(f'--B\r\nContent-Disposition: form-data; name="N{i}";\r\n\r\n\r\n'.encode() for i in range(1, 50))
+    chunks_pulled = 0
+
+    async def stream() -> AsyncGenerator[bytes, None]:
+        nonlocal chunks_pulled
+        for chunk in chunks:
+            chunks_pulled += 1
+            yield chunk
+
+    parser = MultiPartParser(
+        Headers({"Content-Type": "multipart/form-data; boundary=B"}),
+        stream(),
+        max_fields=2,
+    )
+    with pytest.raises(MultiPartException, match="Too many fields"):
+        await parser.parse()
+
+    assert chunks_pulled < len(chunks)
+
+
+@pytest.mark.anyio
+async def test_urlencoded_limit_stops_pulling_the_stream() -> None:
+    chunks = [b"a=1", b"&b=2", b"&c=3", b"&d=4", b"&e=5"]
+    chunks_pulled = 0
+
+    async def stream() -> AsyncGenerator[bytes, None]:
+        nonlocal chunks_pulled
+        for chunk in chunks:
+            chunks_pulled += 1
+            yield chunk
+
+    parser = FormParser(
+        Headers({"content-type": "application/x-www-form-urlencoded"}),
+        stream(),
+        max_fields=1,
+    )
+    with pytest.raises(MultiPartException, match="Too many fields"):
+        await parser.parse()
+
+    assert chunks_pulled < len(chunks)
+
+
+@pytest.mark.parametrize(
+    "app,expectation",
+    [
+        (app, pytest.raises(MultiPartException)),
+        (Starlette(routes=[Mount("/", app=app)]), does_not_raise()),
+    ],
+)
+def test_multipart_truncated_body_returns_400(
+    app: ASGIApp,
+    expectation: AbstractContextManager[Exception],
+    test_client_factory: TestClientFactory,
+) -> None:
+    client = test_client_factory(app)
+    truncated_body = (
+        b"--boundary\r\n"
+        b'Content-Disposition: form-data; name="field1"\r\n\r\n'
+        b"value1\r\n"
+        b"--boundary\r\n"
+        b'Content-Disposition: form-data; name="file"; filename="example.txt"\r\n'
+        b"Content-Type: text/plain\r\n\r\n"
+        b"partial content"
+    )
+    with expectation:
+        response = client.post(
+            "/",
+            content=truncated_body,
+            headers={"Content-Type": "multipart/form-data; boundary=boundary"},
+        )
+        assert response.status_code == 400
+        assert response.text == "Multipart body was truncated before the closing boundary."
 
 
 @pytest.mark.anyio

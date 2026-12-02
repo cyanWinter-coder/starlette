@@ -158,6 +158,18 @@ To limit the complete request body, including uploaded files and multipart
 encoding overhead, configure `max_body_size` on the application, router, mount,
 or route, or use `RequestBodyLimitMiddleware`.
 
+When a multipart request cannot be parsed, `request.form()` raises an
+`HTTPException` with a `400` status code (or a `MultiPartException` when used
+outside an application). The error message distinguishes the failure cause:
+
+* `Missing boundary in multipart.` — the `Content-Type` header has no boundary.
+* `Invalid multipart data.` — the body does not match its declared boundary or
+  contains malformed part headers.
+* `Multipart body was truncated before the closing boundary.` — the request
+  body ended before the multipart message was complete, for example because the
+  client stopped sending. In this case no partial form is returned and every
+  temporary file created while parsing the request is closed.
+
 When you call `async with request.form() as form` you receive a `starlette.datastructures.FormData` which is an immutable
 multidict, containing both file uploads and text input. File upload items are represented as instances of `starlette.datastructures.UploadFile`.
 

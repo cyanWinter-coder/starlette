@@ -3,6 +3,7 @@ from __future__ import annotations
 import codecs
 import sys
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from enum import Enum
 from tempfile import SpooledTemporaryFile
@@ -20,17 +21,22 @@ else:  # pragma: no cover
 if TYPE_CHECKING:
     import python_multipart as multipart
     from python_multipart.exceptions import FormParserError
-    from python_multipart.multipart import MultipartCallbacks, QuerystringCallbacks, parse_options_header
+    from python_multipart.multipart import (
+        MultipartCallbacks,
+        MultipartState,
+        QuerystringCallbacks,
+        parse_options_header,
+    )
 else:
     try:
         try:
             import python_multipart as multipart
             from python_multipart.exceptions import FormParserError
-            from python_multipart.multipart import parse_options_header
+            from python_multipart.multipart import MultipartState, parse_options_header
         except ModuleNotFoundError:  # pragma: no cover
             import multipart
             from multipart.exceptions import FormParserError
-            from multipart.multipart import parse_options_header
+            from multipart.multipart import MultipartState, parse_options_header
     except ModuleNotFoundError:  # pragma: no cover
         multipart = None
         parse_options_header = None
@@ -68,6 +74,48 @@ def _user_safe_decode(src: bytes | bytearray, codec: str) -> str:
 class MultiPartException(Exception):
     def __init__(self, message: str) -> None:
         self.message = message
+
+
+class _CancellableStream:
+    """Shared, cancelable counting boundary for every body read.
+
+    Both form parsers consume the request through this wrapper so that the
+    number of bytes read is tracked in one place, and so that parsing can stop
+    pulling further chunks once a limit has been exceeded or an error has been
+    raised. Once ``cancel()`` is requested the current chunk is still handed to
+    the parser, but no further chunk is awaited from the underlying request
+    stream, keeping a failed request from draining (and buffering) the rest of
+    the body.
+
+    The class implements the async-iterator protocol manually instead of being
+    an async generator, so an early ``break`` deterministically closes the
+    wrapped stream via ``aclose()`` and never leaves a generator to be cleaned
+    up by the garbage collector.
+    """
+
+    def __init__(self, stream: AsyncGenerator[bytes, None]) -> None:
+        self._stream = stream
+        self.bytes_read = 0
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def __aiter__(self) -> _CancellableStream:
+        return self
+
+    async def __anext__(self) -> bytes:
+        if self._cancelled:
+            # Close the wrapped request stream the first time iteration resumes
+            # after cancellation instead of pulling another chunk from it.
+            await self._stream.aclose()
+            raise StopAsyncIteration
+        chunk = await self._stream.__anext__()
+        self.bytes_read += len(chunk)
+        return chunk
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
 
 
 class FormParser:
@@ -123,10 +171,17 @@ class FormParser:
             "on_field_end": self.on_field_end,
         }
         parser = multipart.QuerystringParser(callbacks)
+        stream = _CancellableStream(self.stream)
 
-        async for chunk in self.stream:
-            parser.write(chunk)
-        parser.finalize()
+        try:
+            async with aclosing(stream):
+                async for chunk in stream:
+                    parser.write(chunk)
+                parser.finalize()
+        except BaseException:
+            # Stop consuming the request body once parsing fails on a limit.
+            stream.cancel()
+            raise
 
         return FormData(self._items)
 
@@ -259,27 +314,43 @@ class MultiPartParser:
             "on_end": self.on_end,
         }
 
+        stream = _CancellableStream(self.stream)
+
         try:
+            # Parser construction can itself raise (e.g. a boundary that is too
+            # long), so it must stay inside the cleanup block.
             parser = multipart.MultipartParser(boundary, callbacks)
-            # Feed the parser with data from the request.
-            async for chunk in self.stream:
-                parser.write(chunk)
-                # Write file data, it needs to use await with the UploadFile methods
-                # that call the corresponding file methods *in a threadpool*,
-                # otherwise, if they were called directly in the callback methods above
-                # (regular, non-async functions), that would block the event loop in
-                # the main thread.
-                for part, data in self._file_parts_to_write:
-                    assert part.file  # for type checkers
-                    await part.file.write(data)
-                for part in self._file_parts_to_finish:
-                    assert part.file  # for type checkers
-                    await part.file.seek(0)
-                self._file_parts_to_write.clear()
-                self._file_parts_to_finish.clear()
-            parser.finalize()
+            async with aclosing(stream):
+                # Feed the parser with data from the request.
+                async for chunk in stream:
+                    parser.write(chunk)
+                    # Write file data, it needs to use await with the UploadFile methods
+                    # that call the corresponding file methods *in a threadpool*,
+                    # otherwise, if they were called directly in the callback methods above
+                    # (regular, non-async functions), that would block the event loop in
+                    # the main thread.
+                    for part, data in self._file_parts_to_write:
+                        assert part.file  # for type checkers
+                        await part.file.write(data)
+                    for part in self._file_parts_to_finish:
+                        assert part.file  # for type checkers
+                        await part.file.seek(0)
+                    self._file_parts_to_write.clear()
+                    self._file_parts_to_finish.clear()
+                parser.finalize()
+                # The underlying parser's ``finalize()`` does not verify that the
+                # closing boundary was actually seen, so a request whose body was
+                # cut off mid-part would otherwise resolve to a partial form. An
+                # empty body keeps returning an empty form for backwards
+                # compatibility; any other state than ``END`` after real data was
+                # read means the multipart message was truncated.
+                if stream.bytes_read > 0 and parser.state != MultipartState.END:
+                    raise MultiPartException("Multipart body was truncated before the closing boundary.")
         except BaseException as exc:
-            # Close all the files if parsing or reading the request stream fails.
+            # Stop consuming the request body, and close only the temporary files
+            # created by *this* parse attempt, so a failed request never leaves
+            # spooled data behind and never touches resources it does not own.
+            stream.cancel()
             for file in self._files_to_close_on_error:
                 file.close()
             if isinstance(exc, FormParserError):
